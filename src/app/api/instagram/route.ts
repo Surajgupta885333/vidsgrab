@@ -91,8 +91,10 @@ export async function POST(request: NextRequest) {
     const message = formatUserError(
       error instanceof Error
         ? error.message
-        : "Failed to fetch Instagram media."
+        : "Failed to fetch Instagram media.",
+      "fetch",
+      "instagram"
     );
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: message }, { status: 502 });
   }
 }

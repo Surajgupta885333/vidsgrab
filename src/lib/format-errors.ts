@@ -2,15 +2,40 @@ const QUALITY_UNAVAILABLE =
   "This quality is not available. Please try another quality or Audio MP3.";
 const DOWNLOAD_FAILED =
   "Download failed. Please try again or use a different video.";
+const ANALYZE_UNAVAILABLE =
+  "This video cannot be processed right now. Please try another video.";
+const INSTAGRAM_ANALYZE_UNAVAILABLE =
+  "This post cannot be processed right now. Please try another link.";
 
 type ErrorContext = "fetch" | "download";
+type ErrorPlatform = "youtube" | "instagram";
+
+function analyzeUnavailable(platform: ErrorPlatform): string {
+  return platform === "instagram"
+    ? INSTAGRAM_ANALYZE_UNAVAILABLE
+    : ANALYZE_UNAVAILABLE;
+}
 
 /** Turn raw API errors into user-friendly messages */
 export function formatUserError(
   raw: string,
-  context: ErrorContext = "fetch"
+  context: ErrorContext = "fetch",
+  platform: ErrorPlatform = "youtube"
 ): string {
   const lower = raw.toLowerCase();
+
+  if (
+    raw === "VIDSSAVE_ANALYZE_FAILED" ||
+    lower.includes("analyze failed") ||
+    lower.includes("analyze_failed") ||
+    lower.includes("analyze_msg")
+  ) {
+    return analyzeUnavailable(platform);
+  }
+
+  if (raw === "VIDSSAVE_AUTH_FAILED" || lower.includes("auth_failed")) {
+    return analyzeUnavailable(platform);
+  }
 
   if (
     lower.includes("yt-dlp") ||
@@ -28,7 +53,7 @@ export function formatUserError(
   ) {
     return context === "download"
       ? QUALITY_UNAVAILABLE
-      : "Could not fetch media info. Check the URL and try again.";
+      : analyzeUnavailable(platform);
   }
 
   if (
@@ -41,11 +66,15 @@ export function formatUserError(
   ) {
     return context === "download"
       ? QUALITY_UNAVAILABLE
-      : "Could not fetch media info. Check the URL and try again.";
+      : analyzeUnavailable(platform);
   }
 
   if (lower.includes("video lookup failed") || lower.includes("lookup failed")) {
-    return "Could not fetch media info. Check the URL and try again.";
+    return analyzeUnavailable(platform);
+  }
+
+  if (lower.includes("lookup timed out") || lower.includes("timed out")) {
+    return "The request timed out. Please try again in a moment.";
   }
 
   if (
@@ -67,20 +96,22 @@ export function formatUserError(
   if (lower.includes("video unavailable") || lower.includes("not available")) {
     return context === "download"
       ? QUALITY_UNAVAILABLE
-      : "Could not fetch media info. Check the URL and try again.";
-  }
-
-  if (lower.includes("timed out") || lower.includes("timeout")) {
-    return "Download timed out. Please try again or pick a lower quality.";
+      : analyzeUnavailable(platform);
   }
 
   if (lower.includes("invalid instagram")) {
     return "Invalid Instagram URL. Please check the link and try again.";
   }
 
+  if (lower.includes("not allow")) {
+    return analyzeUnavailable(platform);
+  }
+
   const firstLine = raw.split("\n").find((l) => l.trim().length > 0) || raw;
   if (firstLine.length > 120) {
-    return context === "download" ? QUALITY_UNAVAILABLE : DOWNLOAD_FAILED;
+    return context === "download"
+      ? QUALITY_UNAVAILABLE
+      : analyzeUnavailable(platform);
   }
 
   return firstLine;

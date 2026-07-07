@@ -65,12 +65,233 @@ const parseCache = new Map<
 >();
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const PARSE_TIMEOUT_MS = 25_000;
+const PARSE_MAX_RETRIES = 2;
 
-function getVidssaveConfig() {
+const DEFAULT_VIDSSAVE_AUTH = "20250901majwlqo";
+const DEFAULT_VIDSSAVE_DOMAIN = "api-ak.vidssave.com";
+
+const PLACEHOLDER_AUTH_VALUES = new Set([
+  "",
+  "your_vidssave_auth_token",
+  "not allow",
+]);
+
+interface VidssaveConfig {
+  auth: string;
+  domain: string;
+}
+
+function resolveAuth(raw?: string): string {
+  const trimmed = raw?.trim() || "";
+  if (PLACEHOLDER_AUTH_VALUES.has(trimmed) || trimmed.length < 8) {
+    return DEFAULT_VIDSSAVE_AUTH;
+  }
+  return trimmed;
+}
+
+function getVidssaveConfig(): VidssaveConfig {
   return {
-    auth: process.env.VIDSSAVE_AUTH?.trim() || "20250901majwlqo",
-    domain: process.env.VIDSSAVE_DOMAIN?.trim() || "api-ak.vidssave.com",
+    auth: resolveAuth(process.env.VIDSSAVE_AUTH),
+    domain: process.env.VIDSSAVE_DOMAIN?.trim() || DEFAULT_VIDSSAVE_DOMAIN,
   };
+}
+
+function getVidssaveConfigCandidates(): VidssaveConfig[] {
+  const primary = getVidssaveConfig();
+  const fallback: VidssaveConfig = {
+    auth: DEFAULT_VIDSSAVE_AUTH,
+    domain: DEFAULT_VIDSSAVE_DOMAIN,
+  };
+  if (primary.auth === fallback.auth && primary.domain === fallback.domain) {
+    return [primary];
+  }
+  return [primary, fallback];
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractNestedMessage(msg: string): string {
+  const jsonMatch = msg.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) return msg;
+
+  try {
+    const nested = JSON.parse(jsonMatch[0]) as {
+      msg?: string;
+      status_code?: string;
+      tracker?: { analyze_msg?: string };
+    };
+    return (
+      nested.tracker?.analyze_msg ||
+      nested.msg ||
+      nested.status_code ||
+      msg
+    );
+  } catch {
+    return msg;
+  }
+}
+
+function isAuthFailure(json: {
+  status?: number;
+  status_code?: string;
+  msg?: string;
+}): boolean {
+  const code = json.status_code?.toLowerCase() || "";
+  const msg = (json.msg || "").toLowerCase();
+  return (
+    code === "auth_failed" ||
+    msg === "not allow" ||
+    msg.includes("auth failed")
+  );
+}
+
+function isAnalyzeFailure(json: {
+  status?: number;
+  status_code?: string;
+  msg?: string;
+}): boolean {
+  const code = json.status_code?.toLowerCase() || "";
+  const msg = (json.msg || "").toLowerCase();
+  return (
+    code === "analyze_failed" ||
+    code === "content_not_found" ||
+    code === "not_result" ||
+    msg.includes("analyze failed") ||
+    msg.includes("analyze_msg") ||
+    msg.includes("parse error")
+  );
+}
+
+function buildParseError(
+  json: {
+    status?: number;
+    status_code?: string;
+    msg?: string;
+    message?: string;
+  },
+  httpStatus: number
+): Error {
+  if (isAuthFailure(json)) {
+    return new Error("VIDSSAVE_AUTH_FAILED");
+  }
+
+  if (isAnalyzeFailure(json) || json.status === 0) {
+    const raw = json.msg || json.message || json.status_code || "";
+    const detail = raw ? extractNestedMessage(raw) : "";
+    if (
+      detail.toLowerCase().includes("analyze failed") ||
+      json.status_code?.toLowerCase() === "analyze_failed"
+    ) {
+      return new Error("VIDSSAVE_ANALYZE_FAILED");
+    }
+    return new Error(
+      detail || "No downloadable formats found. The content may be private or restricted."
+    );
+  }
+
+  if (!json.msg && !json.message) {
+    return new Error(`Video lookup failed (${httpStatus}). Please try again.`);
+  }
+
+  return new Error(extractNestedMessage(json.msg || json.message || ""));
+}
+
+async function requestVidssaveParse(
+  normalized: string,
+  origin: VidssaveOrigin,
+  config: VidssaveConfig
+): Promise<VidssaveApiResponse & { status?: number; status_code?: string; msg?: string }> {
+  const body = new URLSearchParams({
+    auth: config.auth,
+    domain: config.domain,
+    origin,
+    link: normalized,
+  });
+
+  const headers: Record<string, string> = {
+    ...VIDSSAVE_HEADERS,
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    ...(origin === "ins"
+      ? { Referer: "https://vidssave.com/ins" }
+      : {}),
+  };
+
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt <= PARSE_MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), PARSE_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(PARSE_URL, {
+        method: "POST",
+        headers,
+        body: body.toString(),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeoutId);
+
+      const rawText = await response.text();
+      let json: VidssaveApiResponse & {
+        status?: number;
+        status_code?: string;
+        msg?: string;
+      };
+
+      try {
+        json = JSON.parse(rawText) as typeof json;
+      } catch {
+        throw new Error(
+          `Video lookup failed (${response.status}). Please try again.`
+        );
+      }
+
+      if (!response.ok) {
+        throw buildParseError(json, response.status);
+      }
+
+      if (
+        isAuthFailure(json) ||
+        isAnalyzeFailure(json) ||
+        json.status === 0 ||
+        !json.data?.resources?.length
+      ) {
+        throw buildParseError(json, response.status);
+      }
+
+      return json;
+    } catch (error) {
+      clearTimeout(timeoutId);
+      lastError =
+        error instanceof Error
+          ? error
+          : new Error("Video lookup failed. Please try again.");
+
+      const retryable =
+        lastError.name === "AbortError" ||
+        lastError.message.includes("fetch failed") ||
+        lastError.message.includes("network");
+
+      if (attempt < PARSE_MAX_RETRIES && retryable) {
+        await sleep(600 * (attempt + 1));
+        continue;
+      }
+
+      if (lastError.name === "AbortError") {
+        throw new Error("Video lookup timed out. Please try again.");
+      }
+
+      throw lastError;
+    }
+  }
+
+  throw lastError || new Error("Video lookup failed. Please try again.");
 }
 
 function normalizeYouTubeUrl(url: string): string {
@@ -199,55 +420,43 @@ async function parseViaVidssave(
     }
   }
 
-  const { auth, domain } = getVidssaveConfig();
-  const body = new URLSearchParams({
-    auth,
-    domain,
-    origin,
-    link: normalized,
-  });
-
-  const headers =
-    origin === "ins"
-      ? { ...VIDSSAVE_HEADERS, Referer: "https://vidssave.com/ins" }
-      : VIDSSAVE_HEADERS;
-
-  const response = await fetch(PARSE_URL, {
-    method: "POST",
-    headers,
-    body: body.toString(),
-    cache: "no-store",
-  });
-
-  if (!response.ok) {
-    throw new Error(
-      `Video lookup failed (${response.status}). Please try again.`
-    );
-  }
-
-  const json = (await response.json()) as VidssaveApiResponse & {
+  const configs = getVidssaveConfigCandidates();
+  let json: VidssaveApiResponse & {
     status?: number;
     status_code?: string;
     msg?: string;
-  };
+  } | null = null;
+  let lastError: Error | null = null;
 
-  if (
-    json.status === 0 ||
-    json.status_code === "content_not_found" ||
-    json.status_code === "not_result"
-  ) {
-    throw new Error(
-      json.msg ||
-        json.message ||
-        "No downloadable formats found. The content may be private or restricted."
-    );
+  for (const config of configs) {
+    try {
+      json = await requestVidssaveParse(normalized, origin, config);
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError =
+        error instanceof Error
+          ? error
+          : new Error("Video lookup failed. Please try again.");
+
+      if (
+        lastError.message === "VIDSSAVE_AUTH_FAILED" &&
+        config !== configs[configs.length - 1]
+      ) {
+        console.warn(
+          "[vidssave] Auth failed with configured credentials, retrying with default."
+        );
+        continue;
+      }
+
+      throw lastError;
+    }
   }
 
-  if (!json.data?.resources?.length) {
-    throw new Error(
-      json.msg ||
-        json.message ||
-        "No downloadable formats found. The content may be private or restricted."
+  if (!json?.data?.resources?.length) {
+    throw (
+      lastError ||
+      new Error("No downloadable formats found. The content may be private or restricted.")
     );
   }
 

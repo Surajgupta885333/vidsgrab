@@ -117,8 +117,9 @@ export async function POST(req: NextRequest) {
     const message = formatUserError(
       error instanceof Error
         ? error.message
-        : "Failed to fetch video details."
+        : "Failed to fetch video details.",
+      "fetch"
     );
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: message }, { status: 502 });
   }
 }
