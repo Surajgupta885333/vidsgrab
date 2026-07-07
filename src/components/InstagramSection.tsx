@@ -11,7 +11,7 @@ import { AdSlot } from "./AdSlot";
 
 import { isValidInstagramUrl } from "@/lib/format-utils";
 import { addRecentDownload } from "@/lib/storage";
-import type { InstagramInfo, DownloadFormat } from "@/lib/types";
+import type { InstagramInfo } from "@/lib/types";
 import { toast } from "sonner";
 import Image from "next/image";
 
@@ -60,22 +60,6 @@ export function InstagramSection({ formId }: InstagramSectionProps) {
     } finally {
       setLoading(false);
     }
-  }
-
-  function buildInstagramDownloadUrl(
-    format: DownloadFormat,
-    itemTitle: string,
-    itemIndex: number
-  ): string {
-    const mediaUrl = url.trim();
-    const params = new URLSearchParams({
-      url: mediaUrl,
-      formatId: format.id,
-      title: itemTitle,
-      ext: format.ext,
-      itemIndex: String(itemIndex),
-    });
-    return `/api/instagram?${params.toString()}`;
   }
 
   return (
@@ -155,14 +139,7 @@ export function InstagramSection({ formId }: InstagramSectionProps) {
                 {item.formats.map((format) => (
                   <FormatCard
                     key={`${item.id}-${format.id}`}
-                    format={{
-                      ...format,
-                      downloadUrl: buildInstagramDownloadUrl(
-                        format,
-                        item.title,
-                        index
-                      ),
-                    }}
+                    format={format}
                   />
                 ))}
               </div>

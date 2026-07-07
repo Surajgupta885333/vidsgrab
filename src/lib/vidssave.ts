@@ -1,4 +1,9 @@
-import type { DownloadFormat, VideoOption } from "./types";
+import type {
+  DownloadFormat,
+  InstagramInfo,
+  InstagramMediaItem,
+  VideoOption,
+} from "./types";
 import { formatDuration, formatFileSize } from "./format-utils";
 
 const PARSE_URL = "https://api.vidssave.com/api/contentsite_api/media/parse";
@@ -26,7 +31,7 @@ export interface VidssaveResource {
   resource_id: string;
   quality: string;
   format: string;
-  type: "video" | "audio";
+  type: "video" | "audio" | "image";
   size: number;
   download_url: string;
 }
@@ -151,13 +156,44 @@ function pickBestAudio(resources: VidssaveResource[]): VidssaveResource | undefi
   return ranked[0];
 }
 
-export async function parseYouTubeViaVidssave(
+type VidssaveOrigin = "cache" | "ins";
+
+function cacheKey(origin: VidssaveOrigin, url: string): string {
+  return `${origin}:${url}`;
+}
+
+export function normalizeInstagramUrl(url: string): string {
+  const trimmed = url.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const match = parsed.pathname.match(
+      /\/(p|reel|reels|tv)\/([A-Za-z0-9_-]+)/
+    );
+    if (match) {
+      const segment = match[1] === "reels" ? "reel" : match[1];
+      return `https://www.instagram.com/${segment}/${match[2]}/`;
+    }
+    const storyMatch = parsed.pathname.match(/\/stories\/[^/]+\/(\d+)/);
+    if (storyMatch) {
+      return `https://www.instagram.com/stories/${parsed.pathname.split("/")[3]}/${storyMatch[1]}/`;
+    }
+  } catch {
+    // fall through
+  }
+  return trimmed;
+}
+
+async function parseViaVidssave(
   url: string,
+  origin: VidssaveOrigin,
   options?: { skipCache?: boolean }
 ): Promise<VidssaveParseResult> {
-  const normalized = normalizeYouTubeUrl(url);
+  const normalized =
+    origin === "ins" ? normalizeInstagramUrl(url) : normalizeYouTubeUrl(url);
+  const key = cacheKey(origin, normalized);
+
   if (!options?.skipCache) {
-    const cached = parseCache.get(normalized);
+    const cached = parseCache.get(key);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.result;
     }
@@ -167,13 +203,18 @@ export async function parseYouTubeViaVidssave(
   const body = new URLSearchParams({
     auth,
     domain,
-    origin: "cache",
+    origin,
     link: normalized,
   });
 
+  const headers =
+    origin === "ins"
+      ? { ...VIDSSAVE_HEADERS, Referer: "https://vidssave.com/ins" }
+      : VIDSSAVE_HEADERS;
+
   const response = await fetch(PARSE_URL, {
     method: "POST",
-    headers: VIDSSAVE_HEADERS,
+    headers,
     body: body.toString(),
     cache: "no-store",
   });
@@ -184,32 +225,66 @@ export async function parseYouTubeViaVidssave(
     );
   }
 
-  const json = (await response.json()) as VidssaveApiResponse;
+  const json = (await response.json()) as VidssaveApiResponse & {
+    status?: number;
+    status_code?: string;
+    msg?: string;
+  };
+
+  if (
+    json.status === 0 ||
+    json.status_code === "content_not_found" ||
+    json.status_code === "not_result"
+  ) {
+    throw new Error(
+      json.msg ||
+        json.message ||
+        "No downloadable formats found. The content may be private or restricted."
+    );
+  }
 
   if (!json.data?.resources?.length) {
     throw new Error(
-      json.message ||
-        "No downloadable formats found. The video may be private or restricted."
+      json.msg ||
+        json.message ||
+        "No downloadable formats found. The content may be private or restricted."
     );
   }
 
   const duration = json.data.duration || 0;
+  const defaultTitle = origin === "ins" ? "Instagram Media" : "YouTube Video";
+  const defaultChannel = origin === "ins" ? "Instagram" : "YouTube";
+
   const result: VidssaveParseResult = {
     id: json.data.id || "",
-    title: json.data.title || "YouTube Video",
+    title: json.data.title || defaultTitle,
     thumbnail: json.data.thumbnail || "",
     duration,
     durationString: duration > 0 ? formatDuration(duration) : "",
-    channel: json.data.user_item?.nickname || "YouTube",
+    channel: json.data.user_item?.nickname || defaultChannel,
     resources: json.data.resources,
   };
 
-  parseCache.set(normalized, {
+  parseCache.set(key, {
     result,
     expiresAt: Date.now() + CACHE_TTL_MS,
   });
 
   return result;
+}
+
+export async function parseYouTubeViaVidssave(
+  url: string,
+  options?: { skipCache?: boolean }
+): Promise<VidssaveParseResult> {
+  return parseViaVidssave(url, "cache", options);
+}
+
+export async function parseInstagramViaVidssave(
+  url: string,
+  options?: { skipCache?: boolean }
+): Promise<VidssaveParseResult> {
+  return parseViaVidssave(url, "ins", options);
 }
 
 export function buildYouTubeDownloadApiUrl(
@@ -277,6 +352,153 @@ export function buildOptionsFromFormats(formats: DownloadFormat[]): VideoOption[
     ext: f.ext,
     size: f.filesizeApprox || "~ MB",
   }));
+}
+
+export function buildInstagramDownloadApiUrl(
+  sourceUrl: string,
+  formatId: string,
+  title: string,
+  options?: { ext?: string; itemIndex?: number }
+): string {
+  const params = new URLSearchParams({
+    url: sourceUrl.trim(),
+    formatId,
+    title: title || "instagram_media",
+    ext: options?.ext || "mp4",
+    itemIndex: String(options?.itemIndex ?? 0),
+  });
+  return `/api/instagram?${params.toString()}`;
+}
+
+function isImageResource(resource: VidssaveResource): boolean {
+  if (resource.type === "image") return true;
+  const fmt = resource.format.toLowerCase();
+  return fmt === "jpg" || fmt === "jpeg" || fmt === "png" || fmt === "webp";
+}
+
+function mediaResources(resources: VidssaveResource[]): VidssaveResource[] {
+  return resources.filter((r) => r.type !== "audio");
+}
+
+function resourceExt(resource: VidssaveResource): string {
+  if (isImageResource(resource)) {
+    const fmt = resource.format.toLowerCase();
+    return fmt === "png" ? "png" : fmt === "webp" ? "webp" : "jpg";
+  }
+  return formatToExt(resource.format, "video");
+}
+
+function buildInstagramFormatsForItem(
+  resources: VidssaveResource[],
+  media: VidssaveResource,
+  sourceUrl: string,
+  title: string,
+  itemIndex: number
+): DownloadFormat[] {
+  const formats: DownloadFormat[] = [];
+  const isVideo = media.type === "video" && !isImageResource(media);
+
+  if (isVideo) {
+    formats.push({
+      id: "best",
+      quality: "Video (HD)",
+      ext: resourceExt(media),
+      type: "video",
+      filesize: media.size > 0 ? media.size : undefined,
+      filesizeApprox: formatFileSize(media.size),
+      downloadUrl: buildInstagramDownloadApiUrl(sourceUrl, "best", title, {
+        ext: resourceExt(media),
+        itemIndex,
+      }),
+    });
+
+    const audio = pickBestAudio(resources);
+    if (audio) {
+      formats.push({
+        id: "audio",
+        quality: "Audio MP3",
+        ext: "mp3",
+        type: "audio",
+        filesize: audio.size > 0 ? audio.size : undefined,
+        filesizeApprox: formatFileSize(audio.size),
+        downloadUrl: buildInstagramDownloadApiUrl(sourceUrl, "audio", title, {
+          ext: "mp3",
+          itemIndex,
+        }),
+      });
+    }
+  } else {
+    formats.push({
+      id: "best",
+      quality: "Photo (Full)",
+      ext: resourceExt(media),
+      type: "image",
+      filesize: media.size > 0 ? media.size : undefined,
+      filesizeApprox: formatFileSize(media.size),
+      downloadUrl: buildInstagramDownloadApiUrl(sourceUrl, "best", title, {
+        ext: resourceExt(media),
+        itemIndex,
+      }),
+    });
+  }
+
+  return formats;
+}
+
+export function buildInstagramInfoFromVidssave(
+  parsed: VidssaveParseResult,
+  sourceUrl: string
+): InstagramInfo {
+  const media = mediaResources(parsed.resources);
+
+  if (!media.length) {
+    throw new Error(
+      "No downloadable media found. The post may be private or restricted."
+    );
+  }
+
+  const isCarousel = media.length > 1;
+  const items: InstagramMediaItem[] = media.map((resource, index) => {
+    const isVideo = resource.type === "video" && !isImageResource(resource);
+    return {
+      id: `${parsed.id || "ig"}-${index}`,
+      type: isVideo ? "video" : "photo",
+      thumbnail: parsed.thumbnail,
+      title: isCarousel
+        ? `${parsed.title} - ${index + 1}`
+        : parsed.title,
+      formats: buildInstagramFormatsForItem(
+        parsed.resources,
+        resource,
+        sourceUrl,
+        parsed.title,
+        index
+      ),
+    };
+  });
+
+  return {
+    id: parsed.id,
+    title: parsed.title,
+    thumbnail: parsed.thumbnail,
+    uploader: parsed.channel,
+    isCarousel,
+    items,
+  };
+}
+
+export function findInstagramResource(
+  resources: VidssaveResource[],
+  formatId: string,
+  itemIndex: number
+): VidssaveResource | null {
+  if (formatId === "audio") {
+    return pickBestAudio(resources) ?? null;
+  }
+
+  const media = mediaResources(resources);
+  const item = media[itemIndex] ?? media[0];
+  return item || null;
 }
 
 export function findResourceForQuality(

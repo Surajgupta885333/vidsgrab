@@ -46,7 +46,8 @@ export async function GET(request: NextRequest) {
     if (!resource?.download_url) {
       return NextResponse.json(
         {
-          error: `This quality isn't available for this video. Try another option.`,
+          error:
+            "This quality is not available. Please try another quality or Audio MP3.",
         },
         { status: 404 }
       );
@@ -59,7 +60,8 @@ export async function GET(request: NextRequest) {
   } catch (error) {
     console.error("YouTube download error:", error);
     const message = formatUserError(
-      error instanceof Error ? error.message : "Download failed."
+      error instanceof Error ? error.message : "Download failed.",
+      "download"
     );
     return NextResponse.json({ error: message }, { status: 500 });
   }

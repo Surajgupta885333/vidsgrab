@@ -1,28 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
-import { sanitizeFilename } from "@/lib/format-utils";
 import { isValidInstagramUrl } from "@/lib/instagram";
-import {
-  downloadInstagramToFile,
-  fetchInstagramViaYtDlp,
-  streamFileAndDelete,
-} from "@/lib/instagram-ytdlp";
-import { isYtDlpAvailable } from "@/lib/ytdlp";
 import { formatUserError } from "@/lib/format-errors";
+import {
+  buildInstagramInfoFromVidssave,
+  findInstagramResource,
+  parseInstagramViaVidssave,
+  resolveVidssaveFileUrl,
+} from "@/lib/vidssave";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
     const url = searchParams.get("url")?.trim();
     const formatId = searchParams.get("formatId")?.trim() || "best";
-    const title = searchParams.get("title")?.trim();
-    const ext = searchParams.get("ext")?.trim() || "mp4";
     const itemIndexParam = searchParams.get("itemIndex");
     const itemIndex =
-      itemIndexParam != null ? parseInt(itemIndexParam, 10) : undefined;
+      itemIndexParam != null ? parseInt(itemIndexParam, 10) : 0;
 
     if (!url) {
       return NextResponse.json({ error: "URL is required." }, { status: 400 });
@@ -35,51 +32,32 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const available = await isYtDlpAvailable();
-    if (!available) {
+    const parsed = await parseInstagramViaVidssave(url, { skipCache: true });
+    const resource = findInstagramResource(
+      parsed.resources,
+      formatId,
+      Number.isFinite(itemIndex) ? itemIndex : 0
+    );
+
+    if (!resource?.download_url) {
       return NextResponse.json(
-        { error: "yt-dlp is not installed. Run: brew install yt-dlp ffmpeg" },
-        { status: 503 }
+        {
+          error:
+            "This quality is not available. Please try another quality or Audio MP3.",
+        },
+        { status: 404 }
       );
     }
 
-    const safeTitle = sanitizeFilename(title || "instagram_media");
-    const isAudio = formatId === "audio";
-    const filename = `${safeTitle}.${isAudio ? "mp3" : ext}`;
+    console.log(`[instagram/download] ${formatId} redirect → ${url}`);
 
-    console.log(`[instagram/download] ${formatId} → ${url}`);
-
-    const isImage = ext === "jpg" || ext === "jpeg" || ext === "webp";
-    const { filePath, ext: fileExt, size } = await downloadInstagramToFile(
-      url,
-      formatId,
-      {
-        isImage,
-        itemIndex: Number.isFinite(itemIndex) ? itemIndex : undefined,
-      }
-    );
-    const stream = streamFileAndDelete(filePath);
-
-    const contentType =
-      fileExt === "mp3"
-        ? "audio/mpeg"
-        : fileExt === "jpg" || fileExt === "jpeg"
-          ? "image/jpeg"
-          : "video/mp4";
-
-    return new NextResponse(stream, {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Content-Disposition": `attachment; filename="${filename}"`,
-        "Content-Length": String(size),
-        "Cache-Control": "no-store",
-      },
-    });
+    const finalUrl = await resolveVidssaveFileUrl(resource.download_url);
+    return NextResponse.redirect(finalUrl, 302);
   } catch (error) {
     console.error("Instagram download error:", error);
     const message = formatUserError(
-      error instanceof Error ? error.message : "Download failed."
+      error instanceof Error ? error.message : "Download failed.",
+      "download"
     );
     return NextResponse.json({ error: message }, { status: 500 });
   }
@@ -104,18 +82,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const available = await isYtDlpAvailable();
-    if (!available) {
-      return NextResponse.json(
-        {
-          error:
-            "yt-dlp is not installed. Run: brew install yt-dlp ffmpeg",
-        },
-        { status: 503 }
-      );
-    }
+    const parsed = await parseInstagramViaVidssave(url);
+    const result = buildInstagramInfoFromVidssave(parsed, url);
 
-    const result = await fetchInstagramViaYtDlp(url);
     return NextResponse.json(result);
   } catch (error) {
     console.error("Instagram API error:", error);
