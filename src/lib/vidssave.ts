@@ -6,7 +6,11 @@ import type {
 } from "./types";
 import { formatDuration, formatFileSize } from "./format-utils";
 
-const PARSE_URL = "https://api.vidssave.com/api/contentsite_api/media/parse";
+const PARSE_PATH = "/api/contentsite_api/media/parse";
+const PARSE_URLS = [
+  `https://api.vidssave.com${PARSE_PATH}`,
+  `https://api-ak.vidssave.com${PARSE_PATH}`,
+];
 
 const VIDSSAVE_HEADERS = {
   "User-Agent":
@@ -65,11 +69,12 @@ const parseCache = new Map<
 >();
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const PARSE_TIMEOUT_MS = 25_000;
-const PARSE_MAX_RETRIES = 2;
+const PARSE_TIMEOUT_MS = 30_000;
+const PARSE_MAX_RETRIES = 3;
 
 const DEFAULT_VIDSSAVE_AUTH = "20250901majwlqo";
-const DEFAULT_VIDSSAVE_DOMAIN = "api-ak.vidssave.com";
+const DEFAULT_VIDSSAVE_DOMAIN = "api.vidssave.com";
+const DOMAIN_CANDIDATES = ["api.vidssave.com", "api-ak.vidssave.com"] as const;
 
 const PLACEHOLDER_AUTH_VALUES = new Set([
   "",
@@ -90,23 +95,47 @@ function resolveAuth(raw?: string): string {
   return trimmed;
 }
 
+function resolveDomain(raw?: string): string {
+  const trimmed = raw?.trim() || "";
+  if ((DOMAIN_CANDIDATES as readonly string[]).includes(trimmed)) {
+    return trimmed;
+  }
+  return DEFAULT_VIDSSAVE_DOMAIN;
+}
+
 function getVidssaveConfig(): VidssaveConfig {
   return {
     auth: resolveAuth(process.env.VIDSSAVE_AUTH),
-    domain: process.env.VIDSSAVE_DOMAIN?.trim() || DEFAULT_VIDSSAVE_DOMAIN,
+    domain: resolveDomain(process.env.VIDSSAVE_DOMAIN),
   };
 }
 
+function maskAuth(auth: string): string {
+  if (auth.length <= 6) return "***";
+  return `${auth.slice(0, 4)}...${auth.slice(-2)}`;
+}
+
 function getVidssaveConfigCandidates(): VidssaveConfig[] {
-  const primary = getVidssaveConfig();
-  const fallback: VidssaveConfig = {
-    auth: DEFAULT_VIDSSAVE_AUTH,
-    domain: DEFAULT_VIDSSAVE_DOMAIN,
+  const envAuth = resolveAuth(process.env.VIDSSAVE_AUTH);
+  const envDomain = resolveDomain(process.env.VIDSSAVE_DOMAIN);
+  const candidates: VidssaveConfig[] = [];
+  const seen = new Set<string>();
+
+  const add = (auth: string, domain: string) => {
+    const key = `${auth}::${domain}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ auth, domain });
   };
-  if (primary.auth === fallback.auth && primary.domain === fallback.domain) {
-    return [primary];
+
+  add(envAuth, envDomain);
+
+  for (const domain of DOMAIN_CANDIDATES) {
+    add(envAuth, domain);
+    add(DEFAULT_VIDSSAVE_AUTH, domain);
   }
-  return [primary, fallback];
+
+  return candidates;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -199,10 +228,23 @@ function buildParseError(
   return new Error(extractNestedMessage(json.msg || json.message || ""));
 }
 
+function isRetryableParseError(error: Error): boolean {
+  return (
+    error.name === "AbortError" ||
+    error.message === "VIDSSAVE_AUTH_FAILED" ||
+    error.message === "VIDSSAVE_ANALYZE_FAILED" ||
+    error.message.includes("fetch failed") ||
+    error.message.includes("network") ||
+    error.message.includes("lookup failed") ||
+    error.message.includes("timed out")
+  );
+}
+
 async function requestVidssaveParse(
   normalized: string,
   origin: VidssaveOrigin,
-  config: VidssaveConfig
+  config: VidssaveConfig,
+  parseUrl: string
 ): Promise<VidssaveApiResponse & { status?: number; status_code?: string; msg?: string }> {
   const body = new URLSearchParams({
     auth: config.auth,
@@ -215,6 +257,8 @@ async function requestVidssaveParse(
     ...VIDSSAVE_HEADERS,
     Accept: "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
     ...(origin === "ins"
       ? { Referer: "https://vidssave.com/ins" }
       : {}),
@@ -227,7 +271,7 @@ async function requestVidssaveParse(
     const timeoutId = setTimeout(() => controller.abort(), PARSE_TIMEOUT_MS);
 
     try {
-      const response = await fetch(PARSE_URL, {
+      const response = await fetch(parseUrl, {
         method: "POST",
         headers,
         body: body.toString(),
@@ -247,6 +291,10 @@ async function requestVidssaveParse(
       try {
         json = JSON.parse(rawText) as typeof json;
       } catch {
+        console.error(
+          `[vidssave] Non-JSON response (${response.status}) from ${parseUrl}:`,
+          rawText.slice(0, 200)
+        );
         throw new Error(
           `Video lookup failed (${response.status}). Please try again.`
         );
@@ -273,18 +321,13 @@ async function requestVidssaveParse(
           ? error
           : new Error("Video lookup failed. Please try again.");
 
-      const retryable =
-        lastError.name === "AbortError" ||
-        lastError.message.includes("fetch failed") ||
-        lastError.message.includes("network");
-
-      if (attempt < PARSE_MAX_RETRIES && retryable) {
-        await sleep(600 * (attempt + 1));
-        continue;
+      if (lastError.name === "AbortError") {
+        lastError = new Error("Video lookup timed out. Please try again.");
       }
 
-      if (lastError.name === "AbortError") {
-        throw new Error("Video lookup timed out. Please try again.");
+      if (attempt < PARSE_MAX_RETRIES && isRetryableParseError(lastError)) {
+        await sleep(800 * (attempt + 1));
+        continue;
       }
 
       throw lastError;
@@ -428,28 +471,38 @@ async function parseViaVidssave(
   } | null = null;
   let lastError: Error | null = null;
 
-  for (const config of configs) {
-    try {
-      json = await requestVidssaveParse(normalized, origin, config);
-      lastError = null;
-      break;
-    } catch (error) {
-      lastError =
-        error instanceof Error
-          ? error
-          : new Error("Video lookup failed. Please try again.");
+  console.log(
+    `[vidssave] Parsing ${origin} url=${normalized} candidates=${configs.length}`
+  );
 
-      if (
-        lastError.message === "VIDSSAVE_AUTH_FAILED" &&
-        config !== configs[configs.length - 1]
-      ) {
-        console.warn(
-          "[vidssave] Auth failed with configured credentials, retrying with default."
+  attemptLoop: for (const parseUrl of PARSE_URLS) {
+    for (const config of configs) {
+      try {
+        console.log(
+          `[vidssave] Trying ${parseUrl} domain=${config.domain} auth=${maskAuth(config.auth)}`
         );
-        continue;
-      }
+        json = await requestVidssaveParse(
+          normalized,
+          origin,
+          config,
+          parseUrl
+        );
+        console.log(
+          `[vidssave] Success domain=${config.domain} resources=${json.data?.resources?.length ?? 0}`
+        );
+        lastError = null;
+        break attemptLoop;
+      } catch (error) {
+        lastError =
+          error instanceof Error
+            ? error
+            : new Error("Video lookup failed. Please try again.");
 
-      throw lastError;
+        console.error(
+          `[vidssave] Failed ${parseUrl} domain=${config.domain} auth=${maskAuth(config.auth)}:`,
+          lastError.message
+        );
+      }
     }
   }
 
