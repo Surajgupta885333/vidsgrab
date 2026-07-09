@@ -103,13 +103,6 @@ function resolveDomain(raw?: string): string {
   return DEFAULT_VIDSSAVE_DOMAIN;
 }
 
-function getVidssaveConfig(): VidssaveConfig {
-  return {
-    auth: resolveAuth(process.env.VIDSSAVE_AUTH),
-    domain: resolveDomain(process.env.VIDSSAVE_DOMAIN),
-  };
-}
-
 function maskAuth(auth: string): string {
   if (auth.length <= 6) return "***";
   return `${auth.slice(0, 4)}...${auth.slice(-2)}`;
